@@ -11,9 +11,9 @@ AI agents (Claude Code, Codex, Cursor) produce code and text that varies between
 ## Solution
 
 An eval harness that:
-- Defines **eval cases** (input + expected output + scoring criteria)
-- **Runs** agents on each case in isolated environments
-- **Scores** outputs using pluggable scorers (exact match, test-based, LLM-as-judge, semantic similarity)
+- Defines **eval cases** (input + expected output + scoring criteria) in YAML
+- **Runs** agents on each case in isolated git worktrees
+- **Scores** outputs using pluggable scorers (exact match, test-based, diff size, contains)
 - **Reports** per-case and aggregate results with regression tracking
 
 ## Architecture
@@ -21,28 +21,28 @@ An eval harness that:
 ```
 ┌─────────────┐     ┌──────────────┐     ┌─────────────┐
 │ Eval Cases  │ ──► │   Runner     │ ──► │   Scorer    │
-│ (YAML/JSON) │     │ (agent exec) │     │ (pluggable) │
-└─────────────┘     └──────────────┘     └──────┬──────┘
-                                                │
+│ (YAML)      │     │ (git worktree│     │ (pluggable) │
+└─────────────┘     │  + agent CLI)│     └──────┬──────┘
+                    └──────────────┘            │
                                                 ▼
                                          ┌─────────────┐
                                          │   Report    │
-                                         │ (JSON/HTML) │
+                                         │ (JSON)      │
                                          └─────────────┘
 ```
 
-## Eval Case Format
+## Eval Case Format (YAML)
 
 ```yaml
 id: refactor-extract-method
 description: "Agent should extract a method from a long function"
 input:
-  file: src/checkout.ts
+  repo: ./fixtures/checkout
   instruction: "Extract the discount calculation into a separate method"
 expected:
   tests_pass: true
   diff_max_lines: 20
-  method_name: "calculateDiscount"
+  method_name: calculateDiscount
 scorers:
   - type: test_pass
     weight: 0.5
@@ -54,62 +54,58 @@ scorers:
     pattern: "calculateDiscount"
 ```
 
-## Scorers
+## Scorers (v1 — 4 built-in)
 
 | Scorer | Description | Use case |
 |--------|-------------|----------|
-| `exact_match` | Output exactly matches expected | Deterministic tasks |
-| `contains` | Output contains expected pattern | Flexible matching |
 | `test_pass` | Run tests, check pass/fail | Code generation |
+| `contains` | Output contains expected pattern | Flexible matching |
 | `diff_size` | Score by diff size (smaller = better) | Refactoring tasks |
-| `llm_judge` | LLM evaluates quality | Open-ended tasks |
-| `semantic` | Embedding similarity | Text generation |
+| `exact_match` | Output exactly matches expected | Deterministic tasks |
 
-## Runners
+Deferred to v2: `llm_judge`, `semantic` (embedding similarity).
+
+## Runners (v1)
 
 | Runner | Description |
 |--------|-------------|
 | `claude-code` | Run via Claude Code CLI |
-| `codex` | Run via OpenAI Codex CLI |
-| `cursor` | Run via Cursor |
 | `custom` | Custom command/script |
 
-## Report Format
+Deferred to v2: `codex`, `cursor`.
 
-```json
-{
-  "run_id": "2026-12-07T10:00:00Z",
-  "model": "claude-sonnet-4",
-  "agent": "claude-code",
-  "cases": [
-    {
-      "id": "refactor-extract-method",
-      "score": 0.85,
-      "scorers": {
-        "test_pass": 1.0,
-        "diff_size": 0.8,
-        "contains": 1.0
-      },
-      "passed": true,
-      "duration_ms": 12340
-    }
-  ],
-  "aggregate": {
-    "total_cases": 50,
-    "passed": 42,
-    "failed": 8,
-    "avg_score": 0.84,
-    "pass_rate": 0.84
-  }
-}
-```
+## Sandbox (non-negotiable)
 
-## Tech Stack (planned)
+Each eval case runs in an isolated git worktree:
+1. Create worktree from the eval repo's HEAD
+2. Run agent in worktree (agent can modify files)
+3. Run tests in worktree
+4. Capture diff
+5. Score
+6. Remove worktree
 
-- **Language:** TypeScript (Bun) or Go
-- **Storage:** JSON files (no DB for v1)
-- **UI:** CLI + optional web dashboard
-- **CI integration:** GitHub Actions workflow
+Agent output is treated as untrusted. Never run outside sandbox.
+
+## Cost control (kill switches)
+
+- Spend cap per run (default $5)
+- Max concurrent cases (default 3)
+- Timeout per case (default 5 min)
+- All configurable via CLI flags
+
+## Security
+
+- Agent runs in isolated git worktree (no access to user's working tree)
+- No network access for agent (firewall/container)
+- API keys sourced from environment, never logged
+- Agent output treated as untrusted (run tests, don't execute)
+
+## Observability
+
+- Structured logs per case (run ID, case ID, duration, score)
+- Progress indicator (X/Y cases complete)
+- Silent stall detection (timeout per case)
+- Failed case trace (full agent output + diff)
 
 ## Non-goals (v1)
 
@@ -117,4 +113,21 @@ scorers:
 - No real-time streaming eval
 - No custom model training
 - No SaaS/hosted version
-EOF
+- No LLM-as-judge scorer (v2)
+- No semantic similarity scorer (v2)
+- No web dashboard (v2)
+- No plugin system for custom scorers (v2)
+
+## Failure statement
+
+The harness must say "I could not determine this" when:
+- Agent times out
+- Agent crashes
+- Output is unparseable
+- Tests fail to run
+
+Never fabricate a score. A case that cannot be scored is marked as `error`, not `fail`.
+
+## Kill criteria
+
+If after 5 real eval runs, the test_pass scorer has > 20% flaky rate → kill or fix eval cases. Do not ship a flaky scorer.
